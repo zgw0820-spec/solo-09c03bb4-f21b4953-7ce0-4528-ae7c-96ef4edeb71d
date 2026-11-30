@@ -1,0 +1,34 @@
+# Linux 诊断 API + 两版巡检程序
+#
+#   docker compose up -d --build
+#
+# patrol: 运行 /release/patrol(首启为 v1; docker compose exec patrol /opt/swap-to-v2.sh 换版)。
+# api:    与 patrol 共享 PID 命名空间, 采样其进程并解析地址, 端口 8080->8000。
+services:
+  patrol:
+    build: ./patrol
+    volumes:
+      - release:/release
+
+  api:
+    build: ./api
+    pid: "service:patrol"          # 共享 PID 命名空间, 才能读 /proc/<patrol>/...
+    cap_add:
+      - SYS_PTRACE                 # 读取其他进程 /proc/<pid>/exe 所需
+    environment:
+      SAMPLES_DIR: /data/samples
+    volumes:
+      - samples:/data/samples      # 采样持久化: 进程退出/API 重启后仍可凭采样号复查
+    ports:
+      - "8080:8000"
+    depends_on:
+      - patrol
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/healthz')"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  release:
+  samples:
