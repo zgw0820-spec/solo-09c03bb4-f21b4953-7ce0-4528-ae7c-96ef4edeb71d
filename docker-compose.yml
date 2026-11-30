@@ -3,7 +3,8 @@
 #   docker compose up -d --build
 #
 # patrol: 运行 /release/patrol(首启为 v1; docker compose exec patrol /opt/swap-to-v2.sh 换版)。
-# api:    与 patrol 共享 PID 命名空间, 采样其进程并解析地址, 端口 8080->8000。
+# api:    与 patrol 共享 PID 命名空间, 采样其进程并解析地址, 端口 8080->8000;
+#         挂载同一发布目录, 提供发布标识查询与回退(准备/切换)接口。
 services:
   patrol:
     build: ./patrol
@@ -17,8 +18,11 @@ services:
       - SYS_PTRACE                 # 读取其他进程 /proc/<pid>/exe 所需
     environment:
       SAMPLES_DIR: /data/samples
+      RELEASE_DIR: /release        # 发布目录; 回退的备件与切换都落在这里
+      RELEASE_EXE: patrol
     volumes:
       - samples:/data/samples      # 采样持久化: 进程退出/API 重启后仍可凭采样号复查
+      - release:/release           # 与 patrol 同一发布目录: 查标识/备回退件/原子切换
     ports:
       - "8080:8000"
     depends_on:

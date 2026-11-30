@@ -4,7 +4,9 @@
 #   1. 编译 patrol v1/v2(PIE + 调试信息)、一个非 PIE 程序;
 #   2. 运行 v1, 然后把发布目录同路径换版成 v2(原子替换);
 #   3. 启动诊断 API, 验证: 换版后仍按运行中的 v1 解析、进程退出后可凭采样号复查、
-#      只留最近一次成功采样、换样时进行中的解析继续用原采样、各类失败路径。
+#      只留最近一次成功采样、换样时进行中的解析继续用原采样、各类失败路径;
+#   4. 回退: 发布标识查询、受理回退(备件准备)、同内容重发导致标识变化 -> 切换 409、
+#      重新受理后切换成功、下次启动运行采样里的程序、准备失败/非发布路径/未知单号。
 #
 # 依赖: gcc addr2line curl jq, 以及可 import fastapi/uvicorn/elftools 的 Python。
 # 用法: PYTHON=/path/to/python [PORT=8123] bash tests/selftest.sh
@@ -61,7 +63,7 @@ readlink "/proc/$PATROL1/exe" | grep -q '(deleted)$' \
 
 # ---------- 启动诊断 API ----------
 say "启动诊断 API"
-SAMPLES_DIR="$ROOT/samples" MAX_ADDRESSES=600000 \
+SAMPLES_DIR="$ROOT/samples" RELEASE_DIR="$ROOT/release" MAX_ADDRESSES=600000 \
     "$PYTHON" -m uvicorn app.main:app --host 127.0.0.1 --port "$PORT" --app-dir "$WS/api" \
     > "$ROOT/api.log" 2>&1 &
 APIPID=$!; PIDS+=("$APIPID")
@@ -81,6 +83,7 @@ mkbody() { # pid st bid addrs...
 }
 line_of() { grep -n "$2" "$1" | head -1 | cut -d: -f1; }
 in_range() { [ "$1" -ge "$2" ] && [ "$1" -le "$3" ]; }
+sha_of() { sha256sum "$1" | cut -d' ' -f1; }
 
 V1_DISK=$(line_of "$WS/patrol/src/patrol_v1.c" 'static void check_disk')
 V2_DISK=$(line_of "$WS/patrol/src/patrol_v2.c" 'static void check_disk')
@@ -225,7 +228,7 @@ check "current == S3" "$(jq -r .sample_id <<<"$BODY")" "$S3"
 say "T13 API 重启后凭采样号复查"
 kill "$APIPID"
 wait "$APIPID" 2>/dev/null || true
-SAMPLES_DIR="$ROOT/samples" MAX_ADDRESSES=600000 \
+SAMPLES_DIR="$ROOT/samples" RELEASE_DIR="$ROOT/release" MAX_ADDRESSES=600000 \
     "$PYTHON" -m uvicorn app.main:app --host 127.0.0.1 --port "$PORT" --app-dir "$WS/api" \
     >> "$ROOT/api.log" 2>&1 &
 APIPID=$!; PIDS+=("$APIPID")
@@ -237,6 +240,148 @@ check "重启后复查返回 200" "$CODE" "200"
 jq -e '.resolved[0].file | test("patrol_v2.c$")' <<<"$BODY" >/dev/null \
     && ok "重启后解析结果正确" || bad "重启后解析异常"
 [ -d "$ROOT/samples/$S1" ] && bad "重启恢复未清理旧采样 S1" || ok "重启恢复只保留最新采样"
+
+# ---------- T14: 发布标识查询 ----------
+say "T14 查询发布标识 GET /release/patrol"
+get /release/patrol
+check "查询发布标识返回 200" "$CODE" "200"
+REL_V2=$(jq -r .release_id <<<"$BODY")
+[ -n "$REL_V2" ] && [ "$REL_V2" != null ] && ok "发布标识 $REL_V2" || bad "未返回发布标识"
+check "内容哈希 == patrol-v2" "$(jq -r .content_sha256 <<<"$BODY")" "$(sha_of "$ROOT/patrol-v2")"
+get /release/patrol
+check "未再发版时标识稳定" "$(jq -r .release_id <<<"$BODY")" "$REL_V2"
+get /release/other
+check "未知发布名 -> 404" "$CODE" "404"
+check "reason=release_not_found" "$(jq -r .detail.reason <<<"$BODY")" "release_not_found"
+
+# ---------- T15: 正常发版(重新发布 v1), 运行中的 v2 不受影响 ----------
+say "T15 正常发版: 把 v1 重新发布到发布目录(运行中的 v2 照常)"
+cp "$ROOT/patrol-v1" "$ROOT/release/.patrol.new"
+mv "$ROOT/release/.patrol.new" "$ROOT/release/patrol"
+get /release/patrol
+REL_V1PUB=$(jq -r .release_id <<<"$BODY")
+[ "$REL_V1PUB" != "$REL_V2" ] && ok "换版后发布标识已变" || bad "换版后发布标识未变"
+check "内容哈希 == patrol-v1" "$(jq -r .content_sha256 <<<"$BODY")" "$(sha_of "$ROOT/patrol-v1")"
+kill -0 "$PATROL2" 2>/dev/null && ok "运行中的 v2 进程照常" || bad "v2 进程异常退出"
+
+# ---------- T16: 带陈旧发布标识受理回退 -> 409 ----------
+say "T16 带陈旧发布标识受理回退 -> 409"
+post /v1/rollbacks "$(jq -n -c --arg s "$S3" --arg r "$REL_V2" '{sample_id:$s,expected_release_id:$r}')"
+check "陈旧标识 -> 409" "$CODE" "409"
+check "reason=release_changed" "$(jq -r .detail.reason <<<"$BODY")" "release_changed"
+
+# ---------- T17: 受理回退; 准备后换样继续, 工单仍用原采样 ----------
+say "T17 受理回退(准备备件); 准备后换样照常, 原采样退役"
+post /v1/rollbacks "$(jq -n -c --arg s "$S3" --arg r "$REL_V1PUB" '{sample_id:$s,expected_release_id:$r}')"
+check "受理回退返回 201" "$CODE" "201"
+RB1=$(jq -r .ticket_id <<<"$BODY")
+[ -n "$RB1" ] && [ "$RB1" != null ] && ok "回退工单 $RB1" || bad "未返回工单号"
+ls "$ROOT/release"/.rollback-* >/dev/null 2>&1 && ok "备件已落发布目录(隐藏文件)" || bad "备件文件未生成"
+post /v1/samples "$(mkbody "$PID2" "$ST2" "$BID" "$A_DISK2")"
+check "准备回退后换样返回 201" "$CODE" "201"
+S3B=$(jq -r .sample_id <<<"$BODY")
+post "/v1/samples/$S3/resolve" "$(jq -n -c --arg a "$A_DISK2" '{addresses:[$a]}')"
+check "原采样 S3 已退役 -> 404" "$CODE" "404"
+
+# ---------- T18: 发版与回退冲突: 同内容重发 -> 标识变 -> 切换 409 ----------
+say "T18 冲突: 重新发布相同内容 -> 发布标识变 -> 切换 409"
+cp "$ROOT/patrol-v1" "$ROOT/release/.patrol.new"
+mv "$ROOT/release/.patrol.new" "$ROOT/release/patrol"
+get /release/patrol
+REL_V1PUB2=$(jq -r .release_id <<<"$BODY")
+[ "$REL_V1PUB2" != "$REL_V1PUB" ] && ok "同内容重发, 发布标识仍变" || bad "同内容重发标识未变"
+check "内容哈希不变(== patrol-v1)" "$(jq -r .content_sha256 <<<"$BODY")" "$(sha_of "$ROOT/patrol-v1")"
+post "/v1/rollbacks/$RB1/apply" '{}'
+check "标识已变 -> 切换 409" "$CODE" "409"
+check "reason=release_changed" "$(jq -r .detail.reason <<<"$BODY")" "release_changed"
+check "已生效发布文件不变(仍 v1)" "$(sha_of "$ROOT/release/patrol")" "$(sha_of "$ROOT/patrol-v1")"
+
+# ---------- T19: 重新受理并切换成功 ----------
+say "T19 重新受理并切换: 一次切换到完整的采样程序, 运行中的巡检照常"
+post /v1/rollbacks "$(jq -n -c --arg s "$S3B" --arg r "$REL_V1PUB2" '{sample_id:$s,expected_release_id:$r}')"
+check "重新受理返回 201" "$CODE" "201"
+RB2=$(jq -r .ticket_id <<<"$BODY")
+post /v1/samples "$(mkbody "$PID2" "$ST2" "$BID" "$A_DISK2")"
+check "受理后再换样返回 201(S3B 退役)" "$CODE" "201"
+S3C=$(jq -r .sample_id <<<"$BODY")
+post "/v1/rollbacks/$RB2/apply" '{}'
+check "切换返回 200(已受理工单仍用原采样 S3B)" "$CODE" "200"
+check "previous_release_id == 准备时标识" "$(jq -r .previous_release_id <<<"$BODY")" "$REL_V1PUB2"
+NEW_RID=$(jq -r .release_id <<<"$BODY")
+[ "$NEW_RID" != "$REL_V1PUB2" ] && ok "切换后发布标识更新" || bad "切换后发布标识未更新"
+check "发布文件内容 == 采样里的 v2" "$(sha_of "$ROOT/release/patrol")" "$(sha_of "$ROOT/patrol-v2")"
+[ -x "$ROOT/release/patrol" ] && ok "发布文件带可执行位" || bad "发布文件不可执行"
+CNT=$(ls "$ROOT/release"/.rollback-* 2>/dev/null | wc -l)
+check "RB2 备件已切换, 仅剩 RB1 备件" "$CNT" "1"
+kill -0 "$PATROL2" 2>/dev/null && ok "正在运行的巡检照常运行" || bad "运行中的巡检受影响"
+post "/v1/rollbacks/$RB2/apply" '{}'
+check "重复切换幂等返回 200" "$CODE" "200"
+check "幂等返回同一发布标识" "$(jq -r .release_id <<<"$BODY")" "$NEW_RID"
+post "/v1/rollbacks/$RB1/apply" '{}'
+check "过期工单(RB1)切换仍 409" "$CODE" "409"
+
+# ---------- T20: 回退成功后, 下次启动使用采样里的程序 ----------
+say "T20 下次启动使用采样里的程序"
+kill "$PATROL2" 2>/dev/null || true
+for _ in $(seq 50); do kill -0 "$PATROL2" 2>/dev/null || break; sleep 0.1; done
+"$ROOT/release/patrol" > "$ROOT/patrol3.log" 2>&1 &
+PATROL3=$!; PIDS+=("$PATROL3")
+for _ in $(seq 50); do grep -q '^IDENTITY ' "$ROOT/patrol3.log" 2>/dev/null && break; sleep 0.1; done
+V3=$(ident_field "$ROOT/patrol3.log" .version)
+check "下次启动运行的是采样里的 v2" "$V3" "2"
+PID3=$(ident_field "$ROOT/patrol3.log" .pid)
+ST3=$(ident_field "$ROOT/patrol3.log" .start_time)
+A_DISK3=$(addr_of "$ROOT/patrol3.log" check_disk)
+post /v1/samples "$(mkbody "$PID3" "$ST3" "$BID" "$A_DISK3")"
+check "新进程采样返回 201" "$CODE" "201"
+S4=$(jq -r .sample_id <<<"$BODY")
+F=$(jq -r '.resolved[0].file' <<<"$BODY")
+case "$F" in *patrol_v2.c) ok "新进程解析到 v2 源文件";; *) bad "新进程解析异常: $F";; esac
+
+# ---------- T21: 准备失败返回原因, 已生效发布文件不变 ----------
+say "T21 准备失败返回原因, 继续使用已生效的发布文件"
+get /release/patrol
+REL_CUR=$(jq -r .release_id <<<"$BODY")
+rm -f "$ROOT/samples/$S4/elf"   # 模拟采样材料损坏
+post /v1/rollbacks "$(jq -n -c --arg s "$S4" --arg r "$REL_CUR" '{sample_id:$s,expected_release_id:$r}')"
+check "准备失败 -> 500" "$CODE" "500"
+check "reason=prepare_failed" "$(jq -r .detail.reason <<<"$BODY")" "prepare_failed"
+MSG=$(jq -r .detail.message <<<"$BODY")
+[ -n "$MSG" ] && [ "$MSG" != null ] && ok "返回失败原因: ${MSG:0:70}" || bad "未返回失败原因"
+check "已生效发布文件不变(仍 v2)" "$(sha_of "$ROOT/release/patrol")" "$(sha_of "$ROOT/patrol-v2")"
+ls "$ROOT/release"/.rollback-*.tmp >/dev/null 2>&1 && bad "临时文件未清理" || ok "临时文件已清理"
+
+# ---------- T22: 非发布路径启动的巡检采样 -> 回退拒绝 ----------
+say "T22 只接受从发布路径启动的巡检程序采样"
+"$ROOT/patrol-v1" > "$ROOT/patrol4.log" 2>&1 &
+PATROL4=$!; PIDS+=("$PATROL4")
+for _ in $(seq 50); do grep -q '^IDENTITY ' "$ROOT/patrol4.log" 2>/dev/null && break; sleep 0.1; done
+PID4=$(ident_field "$ROOT/patrol4.log" .pid)
+ST4=$(ident_field "$ROOT/patrol4.log" .start_time)
+post /v1/samples "$(mkbody "$PID4" "$ST4" "$BID" "0x1")"
+check "非发布路径进程采样返回 201" "$CODE" "201"
+S5=$(jq -r .sample_id <<<"$BODY")
+post /v1/rollbacks "$(jq -n -c --arg s "$S5" --arg r "$REL_CUR" '{sample_id:$s,expected_release_id:$r}')"
+check "非发布路径采样 -> 422" "$CODE" "422"
+check "reason=not_release_path" "$(jq -r .detail.reason <<<"$BODY")" "not_release_path"
+kill "$PATROL4" 2>/dev/null || true
+
+# ---------- T23: 采样号/工单号不存在 ----------
+say "T23 采样号/工单号不存在"
+post /v1/rollbacks "$(jq -n -c --arg s "$S1" --arg r "$REL_CUR" '{sample_id:$s,expected_release_id:$r}')"
+check "退役采样号 -> 404" "$CODE" "404"
+check "reason=sample_not_found" "$(jq -r .detail.reason <<<"$BODY")" "sample_not_found"
+post /v1/rollbacks/rb_000000000000/apply '{}'
+check "未知工单 -> 404" "$CODE" "404"
+check "reason=rollback_not_found" "$(jq -r .detail.reason <<<"$BODY")" "rollback_not_found"
+
+# ---------- T24: 发布文件缺失 ----------
+say "T24 发布文件缺失 -> 查询 404"
+mv "$ROOT/release/patrol" "$ROOT/release/patrol.bak"
+get /release/patrol
+check "发布文件缺失 -> 404" "$CODE" "404"
+check "reason=release_not_found" "$(jq -r .detail.reason <<<"$BODY")" "release_not_found"
+mv "$ROOT/release/patrol.bak" "$ROOT/release/patrol"
 
 # ---------- 汇总 ----------
 say "自测汇总"
